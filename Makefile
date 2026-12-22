@@ -54,6 +54,7 @@ whisper: $(WHISPER_SRC)
 		-DBUILD_SHARED_LIBS=OFF \
 		-DGGML_METAL=ON \
 		-DGGML_METAL_EMBED_LIBRARY=ON \
+		-DGGML_METAL_NDEBUG=ON \
 		-DWHISPER_BUILD_EXAMPLES=OFF \
 		-DWHISPER_BUILD_TESTS=OFF \
 		-DCMAKE_C_FLAGS="-I$(BUILD_LINK)/$(WHISPER_SRC)/ggml/include"
@@ -68,7 +69,8 @@ dev: whisper
 
 # Production app bundle.
 build: whisper
-	wails build -clean
+	wails generate module
+	wails build -clean -skipbindings -skipembedcreate
 
 # Run the built binary directly (skips the .app wrapper).
 run: whisper

@@ -21,15 +21,16 @@ func main() {
 
 	err = wails.Run(&options.App{
 		Title:             "Genie",
-		Width:             560,
-		Height:            720,
-		MinWidth:          480,
-		MinHeight:         560,
+		Width:             540,
+		Height:            700,
+		MinWidth:          460,
+		MinHeight:         520,
 		HideWindowOnClose: true,
 		StartHidden:       true,
 		AssetServer:       &assetserver.Options{Assets: assets},
-		BackgroundColour:  &options.RGBA{R: 0, G: 0, B: 0, A: 255},
+		BackgroundColour:  &options.RGBA{R: 24, G: 25, B: 27, A: 255},
 		OnStartup:         app.startup,
+		OnBeforeClose:     app.beforeClose,
 		OnShutdown:        app.shutdown,
 		Bind:              []interface{}{app},
 		Mac: &mac.Options{

@@ -8,9 +8,36 @@ import (
 	"sync"
 )
 
-// Hotkey is a persisted global keyboard shortcut. Code is the macOS virtual
-// keycode (kVK_* from HIToolbox); the booleans are modifier flags.
-type Hotkey struct {
+type TriggerKind string
+
+const (
+	TriggerKey      TriggerKind = "key"
+	TriggerMouse    TriggerKind = "mouse"
+	TriggerModifier TriggerKind = "modifier"
+)
+
+type Trigger struct {
+	Kind   TriggerKind `json:"kind"`
+	Code   uint16      `json:"code,omitempty"`
+	Button int         `json:"button,omitempty"`
+	Cmd    bool        `json:"cmd,omitempty"`
+	Ctrl   bool        `json:"ctrl,omitempty"`
+	Shift  bool        `json:"shift,omitempty"`
+	Alt    bool        `json:"alt,omitempty"`
+	Label  string      `json:"label"`
+}
+
+func (t Trigger) Equal(other Trigger) bool {
+	return t.Kind == other.Kind &&
+		t.Code == other.Code &&
+		t.Button == other.Button &&
+		t.Cmd == other.Cmd &&
+		t.Ctrl == other.Ctrl &&
+		t.Shift == other.Shift &&
+		t.Alt == other.Alt
+}
+
+type legacyHotkey struct {
 	Code  uint16 `json:"code"`
 	Cmd   bool   `json:"cmd"`
 	Ctrl  bool   `json:"ctrl"`
@@ -19,35 +46,46 @@ type Hotkey struct {
 	Label string `json:"label"`
 }
 
-// Config holds user-tweakable settings persisted to disk.
 type Config struct {
-	ModelName     string `json:"model_name"`
-	MagicWord     string `json:"magic_word"`
-	HotkeyEnabled bool   `json:"hotkey_enabled"`
-	Hotkey        Hotkey `json:"hotkey"`
-	Language      string `json:"language"`
+	ModelName      string    `json:"model_name"`
+	MagicWord      string    `json:"magic_word"`
+	ClearWord      string    `json:"clear_word"`
+	CodingMode     bool      `json:"coding_mode"`
+	CleanFillers   bool      `json:"clean_fillers"`
+	VoiceKeys      bool      `json:"voice_keys"`
+	CustomVocab    string    `json:"custom_vocab"`
+	HotkeyEnabled  bool      `json:"hotkey_enabled"`
+	Triggers       []Trigger `json:"triggers"`
+	SubmitTriggers []Trigger `json:"submit_triggers"`
+	Language       string    `json:"language"`
+	InputDevice    string    `json:"input_device"`
 }
 
-// Default values used when a fresh config is created.
 func defaults() Config {
 	return Config{
 		ModelName:     "ggml-large-v3-turbo-q5_0.bin",
 		MagicWord:     "genie",
+		ClearWord:     "delete",
+		CodingMode:    true,
+		CleanFillers:  true,
+		VoiceKeys:     true,
+		CustomVocab:   "",
 		HotkeyEnabled: true,
-		Hotkey:        Hotkey{Code: 0x0A, Label: "§"},
-		Language:      "auto",
+		Triggers: []Trigger{
+			{Kind: TriggerKey, Code: 0x0A, Label: "§"},
+		},
+		SubmitTriggers: []Trigger{},
+		Language:       "auto",
+		InputDevice:    "",
 	}
 }
 
-// Store wraps a Config with thread-safe load/save backed by a JSON file under
-// ~/Library/Application Support/Genie/config.json.
 type Store struct {
 	path string
 	mu   sync.RWMutex
 	cfg  Config
 }
 
-// NewStore loads (or seeds) the config file and returns an initialized Store.
 func NewStore() (*Store, error) {
 	dir, err := AppSupportDir()
 	if err != nil {
@@ -63,7 +101,6 @@ func NewStore() (*Store, error) {
 	return s, nil
 }
 
-// AppSupportDir returns the per-user data directory used by Genie.
 func AppSupportDir() (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -72,7 +109,6 @@ func AppSupportDir() (string, error) {
 	return filepath.Join(home, "Library", "Application Support", "Genie"), nil
 }
 
-// ModelsDir returns the directory where Whisper model files live.
 func ModelsDir() (string, error) {
 	base, err := AppSupportDir()
 	if err != nil {
@@ -89,17 +125,60 @@ func (s *Store) load() error {
 	if err != nil {
 		return fmt.Errorf("read config: %w", err)
 	}
-	// Unmarshal onto the defaults so missing JSON keys keep their zero-friendly
-	// default values (e.g. HotkeyEnabled stays true if the key isn't present).
+
 	cfg := defaults()
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		return fmt.Errorf("parse config: %w", err)
 	}
+
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err == nil {
+		if _, hasTriggers := raw["triggers"]; !hasTriggers {
+			if legacyRaw, hasLegacy := raw["hotkey"]; hasLegacy {
+				var hk legacyHotkey
+				if err := json.Unmarshal(legacyRaw, &hk); err == nil && hk.Code != 0 {
+					cfg.Triggers = []Trigger{{
+						Kind:  TriggerKey,
+						Code:  hk.Code,
+						Cmd:   hk.Cmd,
+						Ctrl:  hk.Ctrl,
+						Shift: hk.Shift,
+						Alt:   hk.Alt,
+						Label: hk.Label,
+					}}
+				}
+			}
+		}
+	}
+
+	if cfg.Triggers == nil {
+		cfg.Triggers = []Trigger{}
+	}
+	for i := range cfg.Triggers {
+		if cfg.Triggers[i].Kind == "" {
+			cfg.Triggers[i].Kind = TriggerKey
+		}
+	}
+	if cfg.SubmitTriggers == nil {
+		cfg.SubmitTriggers = []Trigger{}
+	}
+	for i := range cfg.SubmitTriggers {
+		if cfg.SubmitTriggers[i].Kind == "" {
+			cfg.SubmitTriggers[i].Kind = TriggerKey
+		}
+	}
+
 	s.cfg = cfg
 	return nil
 }
 
 func (s *Store) save() error {
+	if s.cfg.Triggers == nil {
+		s.cfg.Triggers = []Trigger{}
+	}
+	if s.cfg.SubmitTriggers == nil {
+		s.cfg.SubmitTriggers = []Trigger{}
+	}
 	data, err := json.MarshalIndent(s.cfg, "", "  ")
 	if err != nil {
 		return err
@@ -107,17 +186,24 @@ func (s *Store) save() error {
 	return os.WriteFile(s.path, data, 0o644)
 }
 
-// Get returns a copy of the current config.
 func (s *Store) Get() Config {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.cfg
+	out := s.cfg
+	out.Triggers = append([]Trigger{}, s.cfg.Triggers...)
+	out.SubmitTriggers = append([]Trigger{}, s.cfg.SubmitTriggers...)
+	return out
 }
 
-// Update applies a mutator and persists the result.
 func (s *Store) Update(fn func(*Config)) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	fn(&s.cfg)
+	if s.cfg.Triggers == nil {
+		s.cfg.Triggers = []Trigger{}
+	}
+	if s.cfg.SubmitTriggers == nil {
+		s.cfg.SubmitTriggers = []Trigger{}
+	}
 	return s.save()
 }

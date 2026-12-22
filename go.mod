@@ -4,10 +4,8 @@ go 1.23.0
 
 require (
 	github.com/gen2brain/malgo v0.11.24
-	github.com/ggerganov/whisper.cpp/bindings/go v0.0.0-20260507042818-c81b2dabbc45
 	github.com/maxhawkins/go-webrtcvad v0.0.0-20210121163624-be60036f3083
 	github.com/wailsapp/wails/v2 v2.12.0
-	golang.design/x/hotkey v0.4.1
 )
 
 require (

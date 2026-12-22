@@ -40,13 +40,14 @@ static void genie_set_clipboard(const char* utf8) {
     [pb setString:s forType:NSPasteboardTypeString];
 }
 
-// genie_paste posts a Cmd+V keystroke to the system event tap.
-static void genie_paste(void) {
+static void genie_post_key(CGKeyCode key, CGEventFlags flags) {
     CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStateCombinedSessionState);
-    CGEventRef down = CGEventCreateKeyboardEvent(src, (CGKeyCode)kVK_ANSI_V, true);
-    CGEventSetFlags(down, kCGEventFlagMaskCommand);
-    CGEventRef up = CGEventCreateKeyboardEvent(src, (CGKeyCode)kVK_ANSI_V, false);
-    CGEventSetFlags(up, kCGEventFlagMaskCommand);
+    CGEventRef down = CGEventCreateKeyboardEvent(src, key, true);
+    CGEventSetFlags(down, flags);
+    CGEventSetIntegerValueField(down, kCGEventSourceUserData, 0x47454E49);
+    CGEventRef up = CGEventCreateKeyboardEvent(src, key, false);
+    CGEventSetFlags(up, flags);
+    CGEventSetIntegerValueField(up, kCGEventSourceUserData, 0x47454E49);
 
     CGEventPost(kCGAnnotatedSessionEventTap, down);
     CGEventPost(kCGAnnotatedSessionEventTap, up);
@@ -55,6 +56,42 @@ static void genie_paste(void) {
     if (up) CFRelease(up);
     if (src) CFRelease(src);
 }
+
+static void genie_paste(void) {
+    genie_post_key((CGKeyCode)kVK_ANSI_V, kCGEventFlagMaskCommand);
+}
+
+static void genie_select_all(void) {
+    genie_post_key((CGKeyCode)kVK_ANSI_A, kCGEventFlagMaskCommand);
+}
+
+static void genie_backspace(void) {
+    genie_post_key((CGKeyCode)kVK_Delete, 0);
+}
+
+static void genie_return(void) {
+    genie_post_key((CGKeyCode)kVK_Return, 0);
+}
+
+static void genie_key_with_flags(uint16_t keyCode, int shift, int cmd) {
+    CGEventFlags flags = 0;
+    if (shift) flags |= kCGEventFlagMaskShift;
+    if (cmd)   flags |= kCGEventFlagMaskCommand;
+    genie_post_key((CGKeyCode)keyCode, flags);
+}
+
+static void genie_ctrl_key(CGKeyCode key) {
+    genie_post_key(key, kCGEventFlagMaskControl);
+}
+
+static const char* genie_frontmost_bundle_id(void) {
+    NSRunningApplication* app = [[NSWorkspace sharedWorkspace] frontmostApplication];
+    NSString* bid = app.bundleIdentifier;
+    if (bid == nil) {
+        return strdup("");
+    }
+    return strdup([bid UTF8String]);
+}
 */
 import "C"
 
@@ -62,6 +99,7 @@ import (
 	"errors"
 	"sync"
 	"time"
+	"unicode/utf8"
 	"unsafe"
 )
 
@@ -75,9 +113,29 @@ type macInjector struct {
 	// gen is bumped on every Type call. The deferred restore goroutine only
 	// touches the clipboard if its captured generation still matches — so back-
 	// to-back Type calls can't race each other into corrupting the saved value.
-	gen     uint64
-	savedAt uint64 // gen at the time `saved` was captured; 0 means unset
-	saved   string
+	gen          uint64
+	savedAt      uint64 // gen at the time `saved` was captured; 0 means unset
+	saved        string
+	lastBundleID string
+	curRunes     int
+	prevRunes    int
+}
+
+var terminalBundleIDs = map[string]bool{
+	"com.mitchellh.ghostty":   true,
+	"com.apple.Terminal":      true,
+	"com.googlecode.iterm2":   true,
+	"net.kovidgoyal.kitty":    true,
+	"org.alacritty":           true,
+	"com.github.wez.wezterm":  true,
+	"co.zeit.hyper":           true,
+	"org.tabby":               true,
+}
+
+func frontmostBundleID() string {
+	c := C.genie_frontmost_bundle_id()
+	defer C.free(unsafe.Pointer(c))
+	return C.GoString(c)
 }
 
 // New returns a macOS clipboard-paste injector.
@@ -108,12 +166,116 @@ func (m *macInjector) Type(text string) error {
 	cstr := C.CString(text)
 	C.genie_set_clipboard(cstr)
 	C.free(unsafe.Pointer(cstr))
+
+	bid := frontmostBundleID()
+	if bid != m.lastBundleID {
+		m.lastBundleID = bid
+		m.curRunes = 0
+		m.prevRunes = 0
+	}
+	m.curRunes += utf8.RuneCountInString(text)
 	m.mu.Unlock()
 
 	time.Sleep(20 * time.Millisecond)
 	C.genie_paste()
 
 	go m.restoreAfter(gen, 250*time.Millisecond)
+	return nil
+}
+
+func (m *macInjector) NewSession() {
+	m.mu.Lock()
+	if m.curRunes > 0 {
+		m.prevRunes = m.curRunes
+		m.curRunes = 0
+	}
+	m.mu.Unlock()
+}
+
+func (m *macInjector) Clear() error {
+	if C.genie_ax_trusted() == 0 {
+		return ErrNotTrusted
+	}
+
+	bid := frontmostBundleID()
+	m.mu.Lock()
+	runes := 0
+	if bid == m.lastBundleID {
+		if m.curRunes > 0 {
+			runes = m.curRunes
+		} else {
+			runes = m.prevRunes
+		}
+	}
+	m.curRunes = 0
+	m.prevRunes = 0
+	m.mu.Unlock()
+
+	if terminalBundleIDs[bid] {
+		if runes > 1000 {
+			runes = 1000
+		}
+		if runes > 0 {
+			for i := 0; i < runes; i++ {
+				C.genie_backspace()
+				time.Sleep(1500 * time.Microsecond)
+			}
+			C.genie_ctrl_key(C.CGKeyCode(C.kVK_ANSI_U))
+			return nil
+		}
+		C.genie_ctrl_key(C.CGKeyCode(C.kVK_ANSI_E))
+		time.Sleep(10 * time.Millisecond)
+		C.genie_ctrl_key(C.CGKeyCode(C.kVK_ANSI_U))
+		return nil
+	}
+
+	C.genie_select_all()
+	time.Sleep(20 * time.Millisecond)
+	C.genie_backspace()
+	return nil
+}
+
+func (m *macInjector) PressEnter() error {
+	return m.PressKey(KeyEnter)
+}
+
+func (m *macInjector) PressKey(k Key) error {
+	if C.genie_ax_trusted() == 0 {
+		return ErrNotTrusted
+	}
+	switch k {
+	case KeyEnter:
+		m.mu.Lock()
+		m.curRunes = 0
+		m.prevRunes = 0
+		m.mu.Unlock()
+		C.genie_return()
+	case KeyEscape:
+		C.genie_key_with_flags(C.uint16_t(C.kVK_Escape), 0, 0)
+	case KeyTab:
+		C.genie_key_with_flags(C.uint16_t(C.kVK_Tab), 0, 0)
+	case KeyShiftTab:
+		C.genie_key_with_flags(C.uint16_t(C.kVK_Tab), 1, 0)
+	case KeyBackspace:
+		m.mu.Lock()
+		if m.curRunes > 0 {
+			m.curRunes--
+		}
+		m.mu.Unlock()
+		C.genie_backspace()
+	case KeySpace:
+		C.genie_key_with_flags(C.uint16_t(C.kVK_Space), 0, 0)
+	case KeyUndo:
+		C.genie_key_with_flags(C.uint16_t(C.kVK_ANSI_Z), 0, 1)
+	case KeyUp:
+		C.genie_key_with_flags(C.uint16_t(C.kVK_UpArrow), 0, 0)
+	case KeyDown:
+		C.genie_key_with_flags(C.uint16_t(C.kVK_DownArrow), 0, 0)
+	case KeyLeft:
+		C.genie_key_with_flags(C.uint16_t(C.kVK_LeftArrow), 0, 0)
+	case KeyRight:
+		C.genie_key_with_flags(C.uint16_t(C.kVK_RightArrow), 0, 0)
+	}
 	return nil
 }
 

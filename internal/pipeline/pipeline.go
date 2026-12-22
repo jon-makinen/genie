@@ -4,11 +4,16 @@
 package pipeline
 
 import (
+	"errors"
+	"io"
 	"log"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"unicode"
 
 	"genie/internal/audio"
+	"genie/internal/clean"
 	"genie/internal/config"
 	"genie/internal/inject"
 	"genie/internal/transcribe"
@@ -22,6 +27,14 @@ type StateListener func(recording bool)
 // inject failures). Listeners are invoked synchronously, so they must not
 // block.
 type ErrorListener func(err error)
+
+var ErrRecording = errors.New("already recording")
+
+type Source interface {
+	Start() error
+	Stop()
+	Frames() <-chan audio.Frame
+}
 
 // Pipeline is the top-level orchestrator. It is safe to call Toggle/Start/Stop
 // from any goroutine.
@@ -80,30 +93,41 @@ func (p *Pipeline) Toggle() {
 
 // Start opens the mic and begins transcribing. Idempotent.
 func (p *Pipeline) Start() error {
+	if err := p.StartFrom(p.recorder, p.injector); err != ErrRecording {
+		return err
+	}
+	return nil
+}
+
+// StartFrom takes ownership of src only on success; on error the caller must close it.
+func (p *Pipeline) StartFrom(src Source, out inject.Injector) error {
 	p.mu.Lock()
 	if p.recording {
 		p.mu.Unlock()
-		return nil
+		return ErrRecording
 	}
 
-	if err := p.recorder.Start(); err != nil {
+	if err := src.Start(); err != nil {
 		p.mu.Unlock()
 		return err
 	}
-	splitter, err := vad.NewSplitter(500)
+	splitter, err := vad.NewSplitter(360)
 	if err != nil {
-		p.recorder.Stop()
+		src.Stop()
 		p.mu.Unlock()
 		return err
 	}
 
+	stopCh := make(chan struct{})
+	doneCh := make(chan struct{})
 	p.recording = true
-	p.stopCh = make(chan struct{})
-	p.doneCh = make(chan struct{})
+	p.stopCh = stopCh
+	p.doneCh = doneCh
 	p.mu.Unlock()
 
+	out.NewSession()
 	p.notify(true)
-	go p.run(splitter)
+	go p.run(src, out, splitter, stopCh, doneCh)
 	return nil
 }
 
@@ -127,72 +151,86 @@ func (p *Pipeline) Stop() {
 	<-done
 }
 
-func (p *Pipeline) run(splitter *vad.Splitter) {
+func (p *Pipeline) run(src Source, out inject.Injector, splitter *vad.Splitter, stopCh, doneCh chan struct{}) {
+	var magicStopped atomic.Bool
+	workerDone := make(chan struct{})
+	go func() {
+		defer close(workerDone)
+		for u := range splitter.Utterances() {
+			if magicStopped.Load() {
+				continue
+			}
+			p.handleUtterance(out, u.Samples, &magicStopped)
+		}
+	}()
+
 	defer func() {
-		p.recorder.Stop()
+		src.Stop()
 		splitter.Close()
+		<-workerDone
+		if c, ok := out.(io.Closer); ok {
+			_ = c.Close()
+		}
 		p.mu.Lock()
 		p.recording = false
 		p.stopping = false
 		p.mu.Unlock()
 		p.notify(false)
-		close(p.doneCh)
+		close(doneCh)
 	}()
 
-	frames := p.recorder.Frames()
-	utterances := splitter.Utterances()
-
+	frames := src.Frames()
 	for {
 		select {
-		case <-p.stopCh:
-			// Flush whatever's buffered in the splitter and drain any pending
-			// utterances so the trailing speech still gets transcribed.
-			splitter.Flush()
-			for {
-				select {
-				case u, ok := <-utterances:
-					if !ok {
-						return
-					}
-					p.handleUtterance(u.Samples)
-				default:
-					return
-				}
-			}
+		case <-stopCh:
+			return
 		case f, ok := <-frames:
 			if !ok {
 				return
 			}
 			splitter.Push(f)
-		case u, ok := <-utterances:
-			if !ok {
-				return
-			}
-			p.handleUtterance(u.Samples)
 		}
 	}
 }
 
-func (p *Pipeline) handleUtterance(samples []int16) {
+func (p *Pipeline) handleUtterance(out inject.Injector, samples []int16, magicStopped *atomic.Bool) {
 	text, err := p.whisper.Transcribe(audio.Int16ToFloat32(samples))
 	if err != nil {
 		log.Printf("whisper transcribe: %v", err)
 		return
 	}
-	text = cleanWhisper(text)
+	text = clean.StripMarkers(text)
+	text = clean.CollapseRepetition(text)
 	if text == "" {
 		return
 	}
 
 	cfg := p.store.Get()
 	prefix, magicHit := splitOnMagic(text, cfg.MagicWord)
+	if cfg.CleanFillers {
+		prefix = clean.CleanFillers(prefix)
+	}
 	if prefix != "" {
-		if err := p.injector.Type(prefix + " "); err != nil {
-			log.Printf("inject: %v", err)
-			p.notifyErr(err)
+		if matchesClearCommand(prefix, cfg.ClearWord) {
+			if err := out.Clear(); err != nil {
+				log.Printf("clear: %v", err)
+				p.notifyErr(err)
+			}
+		} else if cfg.VoiceKeys && p.tryVoiceKey(out, prefix) {
+		} else {
+			if cfg.CodingMode {
+				prefix = clean.ApplyCodingSymbols(prefix)
+			}
+			if prefix != "" {
+				if err := out.Type(prefix + " "); err != nil {
+					log.Printf("inject: %v", err)
+					p.notifyErr(err)
+				}
+			}
 		}
 	}
 	if magicHit {
+		magicStopped.Store(true)
 		go p.Stop()
 	}
 }
@@ -213,15 +251,6 @@ func (p *Pipeline) notifyErr(err error) {
 	for _, fn := range listeners {
 		fn(err)
 	}
-}
-
-// cleanWhisper drops bracketed markers and surrounding whitespace.
-func cleanWhisper(text string) string {
-	text = strings.TrimSpace(text)
-	for _, marker := range []string{"[BLANK_AUDIO]", "[MUSIC]", "(silence)"} {
-		text = strings.ReplaceAll(text, marker, "")
-	}
-	return strings.TrimSpace(text)
 }
 
 // splitOnMagic returns the prefix to inject and whether the magic word was hit.
@@ -260,6 +289,100 @@ func indexWord(hay, target string) int {
 		}
 		start = i + 1
 	}
+}
+
+func (p *Pipeline) tryVoiceKey(out inject.Injector, text string) bool {
+	key, ok := matchVoiceKey(text)
+	if !ok {
+		return false
+	}
+	if err := out.PressKey(key); err != nil {
+		log.Printf("press key: %v", err)
+		p.notifyErr(err)
+	}
+	return true
+}
+
+func matchesClearCommand(text, clearWord string) bool {
+	base := normalizeCommand(clearWord)
+	if base == "" {
+		return false
+	}
+	cmd := normalizeCommand(text)
+	if cmd == "" {
+		return false
+	}
+	if cmd == base ||
+		cmd == base+" it" ||
+		cmd == base+" all" ||
+		cmd == base+" that" ||
+		cmd == base+" this" ||
+		cmd == base+" everything" {
+		return true
+	}
+	if base == "delete" {
+		switch cmd {
+		case "clear it", "clear all", "clear input", "clear that", "clear everything", "scratch that", "erase it", "erase all":
+			return true
+		}
+	}
+	return false
+}
+
+var voiceKeyCommands = map[string]inject.Key{
+	"esc":          inject.KeyEscape,
+	"e s c":        inject.KeyEscape,
+	"escape":       inject.KeyEscape,
+	"press esc":    inject.KeyEscape,
+	"press escape": inject.KeyEscape,
+	"hit escape":   inject.KeyEscape,
+
+	"enter":       inject.KeyEnter,
+	"return":      inject.KeyEnter,
+	"send":        inject.KeyEnter,
+	"send it":     inject.KeyEnter,
+	"submit":      inject.KeyEnter,
+	"press enter": inject.KeyEnter,
+	"hit enter":   inject.KeyEnter,
+
+	"tab":       inject.KeyTab,
+	"press tab": inject.KeyTab,
+	"hit tab":   inject.KeyTab,
+	"shift tab": inject.KeyShiftTab,
+	"back tab":  inject.KeyShiftTab,
+
+	"backspace":   inject.KeyBackspace,
+	"back space":  inject.KeyBackspace,
+	"spacebar":    inject.KeySpace,
+	"space bar":   inject.KeySpace,
+	"press space": inject.KeySpace,
+
+	"undo":      inject.KeyUndo,
+	"undo that": inject.KeyUndo,
+
+	"arrow up":    inject.KeyUp,
+	"up arrow":    inject.KeyUp,
+	"arrow down":  inject.KeyDown,
+	"down arrow":  inject.KeyDown,
+	"arrow left":  inject.KeyLeft,
+	"left arrow":  inject.KeyLeft,
+	"arrow right": inject.KeyRight,
+	"right arrow": inject.KeyRight,
+}
+
+func matchVoiceKey(text string) (inject.Key, bool) {
+	k, ok := voiceKeyCommands[normalizeCommand(text)]
+	return k, ok
+}
+
+func normalizeCommand(s string) string {
+	cleaned := strings.Map(func(r rune) rune {
+		if unicode.IsPunct(r) || unicode.IsSymbol(r) || unicode.IsSpace(r) {
+			return ' '
+		}
+		return unicode.ToLower(r)
+	}, s)
+	return strings.Join(strings.Fields(cleaned), " ")
 }
 
 func isWordChar(r rune) bool {

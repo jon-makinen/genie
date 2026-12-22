@@ -1,21 +1,45 @@
-// Package hotkey registers a global system-wide keyboard shortcut and emits
-// toggle events on the returned channel.
 package hotkey
 
-// Binding is a (macOS keycode + modifier flags) pair we ask Carbon to listen for.
+import "genie/internal/keycode"
+
+type Kind string
+
+const (
+	KindKey      Kind = "key"
+	KindMouse    Kind = "mouse"
+	KindModifier Kind = "modifier"
+)
+
+type Action uint8
+
+const (
+	ActionToggle Action = 0
+	ActionSubmit Action = 1
+)
+
 type Binding struct {
-	Code  uint16
-	Cmd   bool
-	Ctrl  bool
-	Shift bool
-	Alt   bool
+	Action Action
+	Kind   Kind
+	Code   uint16
+	Button int
+	Cmd    bool
+	Ctrl   bool
+	Shift  bool
+	Alt    bool
 }
 
-// Toggler is the small surface used by the pipeline.
 type Toggler interface {
-	// Events emits one struct per keypress.
 	Events() <-chan struct{}
-	// Replace unregisters the current binding and registers a new one.
-	Replace(b Binding) error
+	Submits() <-chan struct{}
+	SetBindings(bindings []Binding) error
+	SetEnabled(enabled bool)
+	EnsureStarted() error
+	StartCapture() (<-chan Binding, error)
+	CancelCapture()
+	Active() bool
 	Close()
+}
+
+func FormatBindingLabel(b Binding) string {
+	return keycode.FormatLabel(string(b.Kind), b.Code, b.Button, b.Cmd, b.Ctrl, b.Shift, b.Alt)
 }
